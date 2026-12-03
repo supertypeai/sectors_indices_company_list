@@ -1,7 +1,8 @@
 import pandas as pd
 import yfinance as yf
 from supabase import create_client
-from datetime import datetime
+from datetime import datetime, timedelta
+import argparse
 import os
 from dotenv import load_dotenv
 import json
@@ -54,16 +55,50 @@ scrape_daily = scrape_daily.merge(index_df, on="index_code_yf").drop('index_code
 scrape_daily["date"] = scrape_daily["date"].astype('str')
 
 # Fetch Indonesian index from idx
-date = datetime.strptime(scrape_daily["date"].unique()[0], "%Y-%m-%d").strftime("%Y%m%d")
-
-# Replace this with the URL you want to fetch
-url = f"https://www.idx.co.id/primary/TradingSummary/GetIndexSummary?date={date}&length=9999&start=0"
+requested_date = datetime.strptime(scrape_daily["date"].unique()[0], "%Y-%m-%d").strftime("%Y%m%d")
 
 proxy = os.environ.get("proxy")
+PROXIES = {"http": proxy, "https": proxy} if proxy else None
+LOOKBACK_DAYS = 7
 
-# Fetch the URL
-data = json.loads(idx_get(url, proxies={"http": proxy, "https": proxy} if proxy else None))
-df = pd.DataFrame(data['data'])
+parser = argparse.ArgumentParser()
+parser.add_argument("--dry-run", action="store_true", help="build the rows and print them; skip the Supabase upsert")
+parser.add_argument("--payload-json", help="read the GetIndexSummary payload from this file instead of calling IDX (local testing)")
+args = parser.parse_args()
+
+def fetch_index_summary(day: str) -> list[dict]:
+    if args.payload_json:
+        with open(args.payload_json) as handle:
+            return json.load(handle).get("data") or []
+    url = f"https://www.idx.co.id/primary/TradingSummary/GetIndexSummary?date={day}&length=9999&start=0"
+    return json.loads(idx_get(url, proxies=PROXIES)).get("data") or []
+
+def latest_index_summary(day: str, lookback: int = LOOKBACK_DAYS) -> tuple[str, list[dict]]:
+    """IDX only publishes a day's summary after the close, so a run that lands before
+    publication (or on a holiday) gets an empty `data` list. Walk back to the newest day
+    that does have one instead of crashing on an empty DataFrame."""
+    requested = datetime.strptime(day, "%Y%m%d")
+    for back in range(lookback + 1):
+        candidate = (requested - timedelta(days=back)).strftime("%Y%m%d")
+        rows = fetch_index_summary(candidate)
+        if rows:
+            if back:
+                message = f"IDX has no index summary for {day}; falling back to {candidate} ({len(rows)} rows)"
+                print(message)
+                logging.warning(message)
+            return candidate, rows
+        if args.payload_json:
+            break
+    return day, []
+
+_, index_rows = latest_index_summary(requested_date)
+if not index_rows:
+    message = f"IDX has no index summary for {requested_date} or the {LOOKBACK_DAYS} days before it; nothing to write"
+    print(message)
+    logging.warning(message)
+    raise SystemExit(0)
+
+df = pd.DataFrame(index_rows)
 
 idx_name = pd.read_csv("index_name.csv")
 
@@ -91,6 +126,10 @@ scrape_daily["date"] = scrape_daily["date"].astype('str')
 # reject the whole batch (ON CONFLICT cannot affect a row twice).
 scrape_daily = scrape_daily.drop_duplicates(subset=['index_code', 'date'])
 records = scrape_daily.to_dict(orient='records')
+if args.dry_run:
+    print(f"[dry-run] would upsert {len(records)} rows for {sorted({r['date'][:10] for r in records})}: "
+          f"{sorted({r['index_code'] for r in records})}")
+    raise SystemExit(0)
 try:
     supabase.table("index_daily_data").upsert(records).execute()
 except Exception as error:
