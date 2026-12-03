@@ -1,7 +1,7 @@
 import pandas as pd
 import yfinance as yf
 from supabase import create_client
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import argparse
 import os
 from dotenv import load_dotenv
@@ -32,8 +32,11 @@ url = os.environ.get("SUPABASE_URL")
 key = os.environ.get("SUPABASE_KEY")
 supabase = create_client(url, key)
 
-# Fetch STI, KLSE, FTSE from yf
-indices = ["^STI","^KLSE","WIIDN.FGI"]#["^JKLQ45","IDX30.JK","IDXHIDIV20.JK",'IDXBUMN20.JK',"IDXV30.JK","IDXG30.JK",'IDXQ30.JK','IDXESGL.JK',"SRI-KEHATI.JK","SMINFRA18.JK",'JII70.JK',"KOMPAS100.JK","^JKSE","ECONOMIC30.JK","IDXVESTA28.JK"]
+# Fetch KLSE, FTSE from yf (IDX levels come from GetIndexSummary below).
+# STI is deliberately absent: it is SGX-owned and loaded by
+# sectors_sg_my_data_updater/sgx_scrape/sgx_index_daily.py, so writing it here too
+# just races that series on the (date, index_code) key.
+indices = ["^KLSE","WIIDN.FGI"]#["^JKLQ45","IDX30.JK","IDXHIDIV20.JK",'IDXBUMN20.JK',"IDXV30.JK","IDXG30.JK",'IDXQ30.JK','IDXESGL.JK',"SRI-KEHATI.JK","SMINFRA18.JK",'JII70.JK',"KOMPAS100.JK","^JKSE","ECONOMIC30.JK","IDXVESTA28.JK"]
 
 scrape_daily = pd.DataFrame()
 
@@ -50,12 +53,27 @@ scrape_daily["price"] = round(scrape_daily["price"],2)
 
 index_df = pd.read_csv("index_name.csv")
 
+# index_name.csv is the registry for both halves of the batch (yf tickers + IDX codes),
+# so a missing column or an unregistered ticker must fail loud instead of silently
+# dropping an index or writing rows with no market.
+missing_columns = {"index_code", "index_name", "index_code_yf", "market"} - set(index_df.columns)
+if missing_columns:
+    raise SystemExit(f"index_name.csv is missing column(s) {sorted(missing_columns)}")
+unregistered = set(indices) - set(index_df["index_code_yf"])
+if unregistered:
+    raise SystemExit(f"index_name.csv has no row for yf ticker(s) {sorted(unregistered)}")
+
 scrape_daily = scrape_daily.merge(index_df, on="index_code_yf").drop('index_code_yf',axis=1)
 
 scrape_daily["date"] = scrape_daily["date"].astype('str')
 
 # Fetch Indonesian index from idx
-requested_date = datetime.strptime(scrape_daily["date"].unique()[0], "%Y-%m-%d").strftime("%Y%m%d")
+# IDX publishes WIB dates, so ask for "today in Jakarta" instead of reusing a
+# yfinance row date: a stale ^KLSE (Malaysian holiday while IDX trades) used to pin the
+# request to the previous day and silently skip that day's IDX close. The walk-back in
+# latest_index_summary already covers a pre-publication or holiday run.
+WIB = timezone(timedelta(hours=7))
+requested_date = datetime.now(WIB).strftime("%Y%m%d")
 
 proxy = os.environ.get("proxy")
 PROXIES = {"http": proxy, "https": proxy} if proxy else None
@@ -100,9 +118,7 @@ if not index_rows:
 
 df = pd.DataFrame(index_rows)
 
-idx_name = pd.read_csv("index_name.csv")
-
-df = df[(df['IndexCode'].isin(idx_name['index_code']))|(df['IndexCode'] == "COMPOSITE")].reset_index()
+df = df[(df['IndexCode'].isin(index_df['index_code']))|(df['IndexCode'] == "COMPOSITE")].reset_index()
 
 df = df[['IndexCode', 'Date','Close']]
 
@@ -112,9 +128,20 @@ df["index_code"] = df["index_code"].apply(lambda x: "IHSG" if x == "COMPOSITE" e
 
 df['date'] = pd.to_datetime(df['date'])
 
-df = df.merge(idx_name[["index_code",'index_name']], on="index_code")
+df = df.merge(index_df[["index_code", 'index_name', 'market']], on="index_code")
 
 scrape_daily = pd.concat([scrape_daily,df])
+
+# `market` comes from index_name.csv (the yf tickers and the IDX summary merge both
+# carry it). Refuse to write a row without one: an unlabelled row is what let SGX and
+# KLSE levels masquerade as IDX ones on /v2/index-daily/.
+MARKETS = {"idx", "sgx", "klse"}
+unlabelled = scrape_daily[~scrape_daily["market"].isin(MARKETS)]
+if not unlabelled.empty:
+    raise SystemExit(
+        f"index_name.csv is missing a valid market for {sorted(unlabelled['index_code'].unique())}; "
+        f"expected one of {sorted(MARKETS)}"
+    )
 
 scrape_daily['date'] = pd.to_datetime(scrape_daily['date'])
 
