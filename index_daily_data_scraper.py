@@ -128,7 +128,7 @@ def latest_index_summary(day: str, lookback: int = LOOKBACK_DAYS) -> tuple[str, 
     return day, []
 
 if not args.backfill_from:
-    _, index_rows = latest_index_summary(requested_date)
+    index_day, index_rows = latest_index_summary(requested_date)
     if not index_rows:
         message = f"IDX has no index summary for {requested_date} or the {LOOKBACK_DAYS} days before it; nothing to write"
         print(message)
@@ -180,17 +180,36 @@ if args.dry_run:
     dates = scrape_daily["date"].str[:10]
     print(f"[dry-run] would upsert {len(records)} rows for {dates.min()}..{dates.max()}: "
           f"{sorted(scrape_daily['index_code'].unique())}")
-    raise SystemExit(0)
+else:
+    # Configure supabase client
+    supabase = create_client(os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_KEY"))
+    # Chunked so the one-off backfill (a few thousand rows) stays within request limits;
+    # the daily batch is a single chunk.
+    CHUNK = 1000
+    for start in range(0, len(records), CHUNK):
+        chunk = records[start:start + CHUNK]
+        try:
+            supabase.table("index_daily_data").upsert(chunk).execute()
+        except Exception as error:
+            logging.error(f"Failed to upsert {len(chunk)} rows: {error}")
+            raise
 
-# Configure supabase client
-supabase = create_client(os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_KEY"))
-# Chunked so the one-off backfill (a few thousand rows) stays within request limits;
-# the daily batch is a single chunk.
-CHUNK = 1000
-for start in range(0, len(records), CHUNK):
-    chunk = records[start:start + CHUNK]
-    try:
-        supabase.table("index_daily_data").upsert(chunk).execute()
-    except Exception as error:
-        logging.error(f"Failed to upsert {len(chunk)} rows: {error}")
-        raise
+# Completeness check, after the upsert so the rows that did load stay. Without it a code
+# absent from the IDX payload (dropped by the isin filter) or a stale yfinance bar leaves a
+# hole while the run exits 0. IDX-published codes must have a row on the IDX trading day.
+# yfinance codes (KLSE, FTSE, US) follow their own calendars, so they only have to be
+# fresh: latest bar within YF_MAX_AGE_DAYS of today in Jakarta.
+YF_MAX_AGE_DAYS = 4
+if not args.backfill_from:
+    trading_day = datetime.strptime(index_day, "%Y%m%d").date()
+    today = datetime.strptime(requested_date, "%Y%m%d").date()
+    yf_codes = set(index_df.loc[index_df["index_code_yf"].isin(indices + us_indices), "index_code"])
+    latest = {code: date.fromisoformat(day[:10]) for code, day in scrape_daily.groupby("index_code")["date"].max().items()}
+    missing = sorted(code for code in set(index_df["index_code"]) - yf_codes if latest.get(code) != trading_day)
+    stale = sorted(code for code in yf_codes if code not in latest or (today - latest[code]).days > YF_MAX_AGE_DAYS)
+    if missing or stale:
+        message = (f"index_daily_data incomplete: no row for IDX trading day {trading_day}: {missing}; "
+                   f"latest bar older than {YF_MAX_AGE_DAYS} days: {stale}")
+        print(message)
+        logging.error(message)
+        raise SystemExit(1)
