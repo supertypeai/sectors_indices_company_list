@@ -16,3 +16,5 @@ IHSG,IHSG,^JKSE,idx
 KLSE,Bursa Malaysia,^KLSE,klse
 ECONOMIC30,IDX Cyclical Economy 30,ECONOMIC30.JK,idx
 IDXVESTA28,IDX-Infovesta Multi-Factor 28,IDXVESTA28.JK,idx
+SPX,S&P 500,^GSPC,us
+NDX,Nasdaq-100,^NDX,us
