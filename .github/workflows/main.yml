@@ -1,11 +1,15 @@
 name: Update index daily price 
 
 on:
-  schedule:
-    - cron: '0 11 * * 1-5' # Run every weekday at 6pm (Western Indonesia Time)
-  
+  # Triggered by cron-job.org (workflow_dispatch via the GitHub REST API) at 18:00 WIB
+  # (11:00 UTC) Mon-Fri. No on.schedule on purpose: GH cron drifted 4-13h late and
+  # dropped days, which pushed the load past the 21:00 WIB data SLA.
   workflow_dispatch:
-      
+
+concurrency:
+  group: index-daily-data
+  cancel-in-progress: false
+
 
 jobs:
   build:
