@@ -2625,3 +2625,5 @@
 2026-12-30 11:00:47,330 - INFO: Program started
 2026-12-31 11:00:52,255 - INFO: Program started
 2026-12-31 11:05:30,225 - WARNING: IDX has no index summary for 20261231; falling back to 20261230 (46 rows)
+2027-01-01 11:00:43,857 - INFO: Program started
+2027-01-01 11:03:23,179 - WARNING: IDX has no index summary for 20270101; falling back to 20261230 (46 rows)
